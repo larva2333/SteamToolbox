@@ -855,15 +855,25 @@ class WebViewVideoWidget(QWidget):
                 )
             except Exception:
                 pass
-        if self._ctrl_ptr:
+        ctrl = self._ctrl_ptr
+        self._ctrl_ptr = None
+        self._wv_ptr = None
+        cbs = list(self._cbs)
+        self._cbs.clear()
+        if ctrl:
             try:
-                # 先隐藏并解绑父窗口句柄再 Close，避免与 Qt 销毁 HWND 竞态死锁
-                _vcall(self._ctrl_ptr, 4, ctypes.HRESULT, wintypes.BOOL)(self._ctrl_ptr, False)
-                _vcall(self._ctrl_ptr, 22, ctypes.HRESULT, wintypes.HWND)(self._ctrl_ptr, 0)
-                _vcall(self._ctrl_ptr, 24, ctypes.HRESULT)(self._ctrl_ptr)
-                _vcall(self._ctrl_ptr, 2, ctypes.c_ulong)(self._ctrl_ptr)
+                _vcall(ctrl, 4, ctypes.HRESULT, wintypes.BOOL)(ctrl, False)
             except Exception:
                 pass
-            self._ctrl_ptr = None
-        self._wv_ptr = None
-        self._cbs.clear()
+            # 延后到 Qt 关闭与焦点切换事件完全结束后再释放 COM 控制器，避免跨进程 SendMessage 死锁
+            from PyQt5.QtCore import QTimer
+
+            def _deferred_close():
+                try:
+                    _vcall(ctrl, 24, ctypes.HRESULT)(ctrl)
+                    _vcall(ctrl, 2, ctypes.c_ulong)(ctrl)
+                except Exception:
+                    pass
+                cbs.clear()
+
+            QTimer.singleShot(80, _deferred_close)

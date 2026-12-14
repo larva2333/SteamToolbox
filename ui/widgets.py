@@ -362,9 +362,9 @@ class StatusBadge(QLabel):
 
 
 _META_LOCK = threading.Lock()
-_NET_SEMAPHORE = threading.Semaphore(20)
+_NET_SEMAPHORE = threading.Semaphore(10)
 _THREAD_LOCAL = threading.local()
-QThreadPool.globalInstance().setMaxThreadCount(max(24, QThreadPool.globalInstance().maxThreadCount()))
+QThreadPool.globalInstance().setMaxThreadCount(max(12, QThreadPool.globalInstance().maxThreadCount()))
 
 
 def _get_img_session() -> requests.Session:
@@ -372,7 +372,7 @@ def _get_img_session() -> requests.Session:
     if s is None:
         s = requests.Session()
         s.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0"})
-        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
         s.mount("https://", adapter)
         s.mount("http://", adapter)
         _THREAD_LOCAL.session = s
