@@ -431,9 +431,12 @@ _PLAYER_HTML = """<!DOCTYPE html>
 
     if (src.includes('.m3u8') && window.Hls && Hls.isSupported()) {
       const hls = new Hls({
-        startLevel: 0,
-        abrEwmaDefaultEstimate: 400000,
-        maxBufferLength: 8,
+        autoStartLoad: false,
+        capLevelToPlayerSize: true,
+        abrEwmaDefaultEstimate: 1200000,
+        abrBandWidthFactor: 0.85,
+        abrBandWidthUpFactor: 0.55,
+        maxBufferLength: 15,
         maxMaxBufferLength: 60,
         backBufferLength: 90,
         enableWorker: true
@@ -441,7 +444,26 @@ _PLAYER_HTML = """<!DOCTYPE html>
       sl.hls = hls;
       hls.loadSource(src);
       hls.attachMedia(vid);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => { safePlay(vid); });
+      hls.on(Hls.Events.MANIFEST_PARSED, (ev, data) => {
+        // Steam master.m3u8 通常把 1080p 排在最前；优先挑选 480p/720p 秒开并封顶 720p
+        const lvls = (data && data.levels) || [];
+        let startIdx = -1, startH = -1;
+        let capIdx = -1, capH = -1;
+        let minIdx = 0, minB = Infinity;
+        for (let i = 0; i < lvls.length; i++) {
+          const lv = lvls[i];
+          const h = lv.height || 0;
+          const b = lv.bitrate || 0;
+          if (b > 0 && b < minB) { minB = b; minIdx = i; }
+          if (h > 0 && h <= 760 && h > capH) { capH = h; capIdx = i; }
+          if (h > 0 && h <= 540 && h > startH) { startH = h; startIdx = i; }
+        }
+        if (startIdx < 0) startIdx = minIdx;
+        if (capIdx >= 0) hls.autoLevelCapping = capIdx;
+        hls.currentLevel = startIdx;
+        hls.startLoad();
+        safePlay(vid);
+      });
       hls.on(Hls.Events.ERROR, (ev, data) => {
         if (data.fatal && !sl.started && activeIdx === idx) {
           posterHint.textContent = '视频缓冲失败，可滚轮切换下一个';
