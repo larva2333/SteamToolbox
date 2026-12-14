@@ -17,24 +17,17 @@ from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QOpenGLWidget,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSlider,
-    QStackedLayout,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from config import BIN_DIR, DEFAULT_CACHE_DIR, IMAGE_CACHE_DIR, config
-
-if str(BIN_DIR) not in os.environ.get("PATH", ""):
-    os.environ["PATH"] = str(BIN_DIR) + os.pathsep + os.environ.get("PATH", "")
-
-import mpv
+from config import DEFAULT_CACHE_DIR, IMAGE_CACHE_DIR, config
+from ui.webview_player import WebViewVideoWidget
 
 
 class WorkerSignals(QObject):
@@ -672,377 +665,6 @@ _IMAGE_VIEWER_CACHE: Dict[str, bytes] = {}
 VIDEO_CACHE_DIR = DEFAULT_CACHE_DIR / "videos"
 
 
-_STREAM_URL_CACHE: Dict[str, tuple] = {}
-
-
-def _resolve_mpv_streams(video_url: str) -> tuple:
-    """将 Steam hls_264_master.m3u8 解析为单路 480p/720p 视频流与独立音轨流，避免 mpv 并发探测 5 路流超时。"""
-    if video_url in _STREAM_URL_CACHE:
-        return _STREAM_URL_CACHE[video_url]
-    if ".m3u8" not in video_url or "master" not in video_url:
-        return video_url, ""
-    try:
-        master_txt = _get_img_session().get(video_url, timeout=8).text
-        base_url = video_url.rsplit("/", 1)[0] + "/"
-        m_aud = re.search(r'#EXT-X-MEDIA:TYPE=AUDIO[^#]*URI="([^"]+)"', master_txt)
-        audio_rel = m_aud.group(1) if m_aud else ""
-        streams = re.findall(r"#EXT-X-STREAM-INF:([^\n]+)\n([^\n]+)", master_txt)
-        video_rel = ""
-        if streams:
-            video_rel = streams[-1][1].strip()
-            for info, uri in streams:
-                if "x480" in info:
-                    video_rel = uri.strip()
-                    break
-                if "x360" in info:
-                    video_rel = uri.strip()
-        v_url = (video_rel if video_rel.startswith("http") else base_url + video_rel) if video_rel else video_url
-        a_url = (audio_rel if audio_rel.startswith("http") else base_url + audio_rel) if audio_rel else ""
-        _STREAM_URL_CACHE[video_url] = (v_url, a_url)
-        return v_url, a_url
-    except Exception:
-        return video_url, ""
-
-
-class MpvVideoWidget(QOpenGLWidget):
-    """基于开源 libmpv + QOpenGLWidget 的专业视频渲染控件，100% 兼容无边框圆角窗口。"""
-
-    frame_update = pyqtSignal()
-    time_changed = pyqtSignal(float)
-    duration_changed = pyqtSignal(float)
-    pause_changed = pyqtSignal(bool)
-    eof_changed = pyqtSignal(bool)
-    cache_changed = pyqtSignal(object)
-    buffering_changed = pyqtSignal(bool)
-    stream_resolved = pyqtSignal(int, str, str)
-    clicked = pyqtSignal()
-    wheel_scrolled = pyqtSignal(int)
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setMinimumSize(860, 450)
-        self.ctx = None
-        self._play_seq = 0
-        self.player = mpv.MPV(
-            vo="libmpv",
-            hwdec="auto",
-            keep_open="yes",
-            cache="yes",
-            cache_on_disk="no",
-            demuxer_readahead_secs=15,
-            cache_pause="yes",
-            cache_pause_initial="no",
-            network_timeout=10,
-            demuxer_max_bytes="64M",
-            demuxer_max_back_bytes="48M",
-            hr_seek="yes",
-            hr_seek_framedrop="yes",
-            ytdl=False,
-        )
-        self.player.volume = 80
-        self.frame_update.connect(self.update, Qt.QueuedConnection)
-        self.stream_resolved.connect(self._on_stream_resolved)
-
-        @self.player.property_observer("time-pos")
-        def _on_time(_name, val):
-            if val is not None and not sip.isdeleted(self):
-                self.time_changed.emit(float(val))
-
-        @self.player.property_observer("duration")
-        def _on_dur(_name, val):
-            if val is not None and not sip.isdeleted(self):
-                self.duration_changed.emit(float(val))
-
-        @self.player.property_observer("pause")
-        def _on_pause(_name, val):
-            if val is not None and not sip.isdeleted(self):
-                self.pause_changed.emit(bool(val))
-
-        @self.player.property_observer("eof-reached")
-        def _on_eof(_name, val):
-            if val is not None and not sip.isdeleted(self):
-                self.eof_changed.emit(bool(val))
-
-        self._buf_flags = [False, False]  # [paused_for_cache, seeking]
-
-        @self.player.property_observer("paused-for-cache")
-        def _on_pfc(_name, val):
-            if val is not None and not sip.isdeleted(self):
-                self._buf_flags[0] = bool(val)
-                self.buffering_changed.emit(any(self._buf_flags))
-
-        @self.player.property_observer("seeking")
-        def _on_seeking_prop(_name, val):
-            if val is not None and not sip.isdeleted(self):
-                self._buf_flags[1] = bool(val)
-                self.buffering_changed.emit(any(self._buf_flags))
-
-    def initializeGL(self) -> None:
-        get_proc = mpv.MpvGlGetProcAddressFn(lambda _, name: int(self.context().getProcAddress(name)))
-        self.ctx = mpv.MpvRenderContext(self.player, "opengl", opengl_init_params={"get_proc_address": get_proc})
-        self.ctx.update_cb = lambda: (not sip.isdeleted(self)) and self.frame_update.emit()
-
-    def paintGL(self) -> None:
-        if self.ctx:
-            dpr = self.devicePixelRatioF()
-            w, h = max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr))
-            self.ctx.render(flip_y=True, opengl_fbo={"fbo": self.defaultFramebufferObject(), "w": w, "h": h})
-
-    def play_url(self, url: str) -> None:
-        self._play_seq += 1
-        seq = self._play_seq
-
-        def _worker():
-            v_u, a_u = _resolve_mpv_streams(url)
-            if not sip.isdeleted(self):
-                self.stream_resolved.emit(seq, v_u, a_u)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_stream_resolved(self, seq: int, v_url: str, a_url: str) -> None:
-        if seq != self._play_seq or not self.player:
-            return
-        self.player.pause = False
-        self.player.audio_files = [a_url] if a_url else []
-        self.player.play(v_url)
-
-    def stop_play(self) -> None:
-        self._play_seq += 1
-        if self.player:
-            try:
-                self.player.command("stop")
-            except Exception:
-                pass
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton:
-            self.clicked.emit()
-            event.accept()
-        else:
-            super().mousePressEvent(event)
-
-    def wheelEvent(self, event) -> None:
-        dy = event.angleDelta().y()
-        if dy != 0:
-            self.wheel_scrolled.emit(dy)
-            event.accept()
-        else:
-            super().wheelEvent(event)
-
-    def shutdown(self) -> None:
-        if self.ctx:
-            try:
-                self.makeCurrent()
-                self.ctx.free()
-                self.doneCurrent()
-            except Exception:
-                pass
-            self.ctx = None
-        if self.player:
-            pl = self.player
-            self.player = None
-
-            def _bg_term():
-                try:
-                    pl.terminate()
-                except Exception:
-                    pass
-
-            threading.Thread(target=_bg_term, daemon=True).start()
-
-
-class PlayerIconButton(QPushButton):
-    """矢量自绘播放器控制图标按钮（play / pause / volume / mute）。"""
-
-    def __init__(self, icon_kind: str, size: int = 34, accent: bool = False, parent=None) -> None:
-        super().__init__("", parent)
-        self.icon_kind = icon_kind
-        self.accent = accent
-        self.setFixedSize(size, size)
-        self.setCursor(Qt.PointingHandCursor)
-        if accent:
-            self.setStyleSheet(
-                f"QPushButton {{ background-color: #3B82F6; border: none; border-radius: {size // 2}px; }}"
-                "QPushButton:hover { background-color: #2563EB; }"
-            )
-        else:
-            self.setStyleSheet(
-                f"QPushButton {{ background-color: transparent; border: none; border-radius: {size // 2}px; }}"
-                "QPushButton:hover { background-color: rgba(255, 255, 255, 22); }"
-            )
-
-    def set_icon_kind(self, kind: str) -> None:
-        self.icon_kind = kind
-        self.update()
-
-    set_icon = set_icon_kind
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        col = QColor("#FFFFFF") if (self.accent or self.underMouse()) else QColor("#CBD5E1")
-        cx, cy = self.width() // 2, self.height() // 2
-
-        if self.icon_kind == "play":
-            p.setBrush(col)
-            p.setPen(Qt.NoPen)
-            r = max(6.0, self.width() * 0.20)
-            ox = max(1.0, r * 0.18)
-            tri = QPolygonF([
-                QPoint(int(cx - r * 0.72 + ox), int(cy - r * 0.92)),
-                QPoint(int(cx + r * 0.98 + ox), int(cy)),
-                QPoint(int(cx - r * 0.72 + ox), int(cy + r * 0.92)),
-            ])
-            p.drawPolygon(tri)
-        elif self.icon_kind == "pause":
-            p.setBrush(col)
-            p.setPen(Qt.NoPen)
-            bw = max(3, int(self.width() * 0.11))
-            bh = max(12, int(self.height() * 0.42))
-            gap = max(2, int(bw * 0.8))
-            p.drawRoundedRect(cx - gap - bw, cy - bh // 2, bw, bh, 1, 1)
-            p.drawRoundedRect(cx + gap, cy - bh // 2, bw, bh, 1, 1)
-        elif self.icon_kind in ("volume", "mute"):
-            p.setBrush(col)
-            p.setPen(Qt.NoPen)
-            body = QPolygonF([
-                QPoint(cx - 6, cy - 3), QPoint(cx - 2, cy - 3),
-                QPoint(cx + 2, cy - 6), QPoint(cx + 2, cy + 6),
-                QPoint(cx - 2, cy + 3), QPoint(cx - 6, cy + 3),
-            ])
-            p.drawPolygon(body)
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(col, 1.5))
-            if self.icon_kind == "volume":
-                p.drawArc(QRectF(cx + 1, cy - 4, 6, 8), -55 * 16, 110 * 16)
-            else:
-                p.drawLine(cx + 4, cy - 3, cx + 8, cy + 3)
-                p.drawLine(cx + 8, cy - 3, cx + 4, cy + 3)
-
-
-class ClickableSlider(QSlider):
-    """支持鼠标左键单击任意位置直接跳转，并支持白色已缓存区间显示。"""
-
-    seek_requested = pyqtSignal(int)
-
-    def __init__(self, orientation=Qt.Horizontal, parent=None) -> None:
-        super().__init__(orientation, parent)
-        self._show_buffer = False
-        self._buf_ranges: List[tuple] = []
-
-    def enable_buffer_display(self, enabled: bool = True) -> None:
-        self._show_buffer = enabled
-        self.update()
-
-    def set_buffered_ranges(self, ranges: List[tuple]) -> None:
-        self._buf_ranges = ranges
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        if not self._show_buffer or self.orientation() != Qt.Horizontal:
-            super().paintEvent(event)
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        w, h = self.width(), self.height()
-        pad = 6
-        track_w = max(1, w - pad * 2)
-        cy = h // 2
-        gh = 4
-        gy = cy - gh // 2
-
-        # 1. 底槽
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#263248"))
-        p.drawRoundedRect(pad, gy, track_w, gh, 2, 2)
-
-        # 2. 白色已缓存区间
-        if self._buf_ranges:
-            p.setBrush(QColor(255, 255, 255, 165))
-            for s, e in self._buf_ranges:
-                x1 = pad + int(max(0.0, min(1.0, s)) * track_w)
-                x2 = pad + int(max(0.0, min(1.0, e)) * track_w)
-                if x2 > x1:
-                    p.drawRoundedRect(x1, gy, max(3, x2 - x1), gh, 2, 2)
-
-        # 3. 天蓝已播放进度 + 滑块
-        span = max(1, self.maximum() - self.minimum())
-        ratio = max(0.0, min(1.0, (self.value() - self.minimum()) / span))
-        px = pad + int(ratio * track_w)
-        if px > pad:
-            p.setBrush(QColor("#66C0F4"))
-            p.drawRoundedRect(pad, gy, px - pad, gh, 2, 2)
-
-        r = 6 if self.underMouse() else 5
-        p.setBrush(QColor("#FFFFFF") if self.underMouse() else QColor("#66C0F4"))
-        p.drawEllipse(QPoint(px, cy), r, r)
-
-    def _pos_to_val(self, x: int) -> int:
-        pad = 6 if self._show_buffer else 0
-        span = max(1, self.width() - pad * 2)
-        ratio = max(0.0, min(1.0, (x - pad) / span))
-        return int(self.minimum() + ratio * (self.maximum() - self.minimum()))
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.maximum() > self.minimum():
-            self.setValue(self._pos_to_val(event.x()))
-            self.setSliderDown(True)
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        if (event.buttons() & Qt.LeftButton) and self.maximum() > self.minimum():
-            self.setValue(self._pos_to_val(event.x()))
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.maximum() > self.minimum():
-            self.setValue(self._pos_to_val(event.x()))
-            self.setSliderDown(False)
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-
-class LoadingSpinner(QWidget):
-    """平滑旋转的加载圆环控件，用于视频缓冲加载指示。"""
-
-    def __init__(self, size: int = 34, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setFixedSize(size, size)
-        self._angle = 0
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
-
-    def _tick(self) -> None:
-        self._angle = (self._angle + 18) % 360
-        self.update()
-
-    def start(self) -> None:
-        if not self._timer.isActive():
-            self._timer.start(35)
-        self.show()
-
-    def stop(self) -> None:
-        self._timer.stop()
-
-    def paintEvent(self, event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        pen_bg = QPen(QColor(255, 255, 255, 45), 3.5, Qt.SolidLine, Qt.RoundCap)
-        p.setPen(pen_bg)
-        rect = self.rect().adjusted(4, 4, -4, -4)
-        p.drawEllipse(rect)
-
-        pen_fg = QPen(QColor("#60A5FA"), 3.5, Qt.SolidLine, Qt.RoundCap)
-        p.setPen(pen_fg)
-        p.drawArc(rect, (90 - self._angle) * 16, -105 * 16)
-
-
 class _StripScrollArea(QScrollArea):
     """支持鼠标滚轮横向滚动的底部缩略图预览栏。"""
 
@@ -1057,40 +679,27 @@ class _StripScrollArea(QScrollArea):
 
 
 class MediaViewerDialog(FramelessDialog):
-    """Steam 商店经典款媒体预览框：libmpv OpenGL 内核 + 极简天蓝细进度条 + 底部缩略图快速切换 + 滚轮切换。"""
+    """Steam 商店经典款媒体预览框：Edge WebView2 + hls.js 轻量内核 + 底部缩略图快速切换 + 滚轮切换。"""
 
     def __init__(self, media_items: List[Dict[str, str]], start_index: int = 0, parent: Optional[QWidget] = None) -> None:
         super().__init__("商店媒体预览", parent)
         self.media_items = media_items
         self.index = max(0, min(start_index, len(media_items) - 1))
-        self._poster_pixmap: Optional[QPixmap] = None
-        self._duration = 0.0
-        self._seeking = False
-        self._seek_hold = False
-        self._muted = False
-        self._last_vol = 80
+        self._volume = 80
         self._wheel_locked = False
         self._thumb_btns: List[QPushButton] = []
+        self.video_pool: Dict[int, WebViewVideoWidget] = {}
+        self.cur_video: Optional[WebViewVideoWidget] = None
 
         host = parent.window() if parent else None
-        if host and (host.isMaximized() or host.width() > 1400):
-            self.resize(max(960, int(host.width() * 0.84)), max(690, int(host.height() * 0.88)))
+        top_host = host
+        while top_host and isinstance(top_host, FramelessDialog) and top_host.parentWidget():
+            top_host = top_host.parentWidget().window()
+        if top_host and (top_host.isMaximized() or top_host.width() > 1400):
+            self.resize(max(960, int(top_host.width() * 0.84)), max(690, int(top_host.height() * 0.88)))
         else:
             self.resize(960, 690)
 
-        self._load_timeout_timer = QTimer(self)
-        self._load_timeout_timer.setSingleShot(True)
-        self._load_timeout_timer.timeout.connect(self._on_load_timeout)
-
-        self._cache_poll_timer = QTimer(self)
-        self._cache_poll_timer.timeout.connect(self._poll_cache_ranges)
-        self._cache_poll_timer.start(350)
-
-        self._buf_show_timer = QTimer(self)
-        self._buf_show_timer.setSingleShot(True)
-        self._buf_show_timer.timeout.connect(self._show_buf_overlay)
-
-        # 主内容容器（上方：媒体主视图；下方：底部缩略图条）
         root_box = QWidget()
         root_lay = QVBoxLayout(root_box)
         root_lay.setContentsMargins(0, 0, 0, 0)
@@ -1107,168 +716,11 @@ class MediaViewerDialog(FramelessDialog):
         self.img_lbl.setStyleSheet("background-color: #07090E; border-radius: 12px; color: #94A3B8;")
         self.stack.addWidget(self.img_lbl)
 
-        # Page 1: Steam 经典视频容器（画面 + 紧贴下方的极简细进度条）
-        self.video_box = QFrame()
-        self.video_box.setObjectName("SteamVideoBox")
-        self.video_box.setStyleSheet(
-            "QFrame#SteamVideoBox { background-color: #090C12; border-radius: 12px; }"
-        )
-        vb_lay = QVBoxLayout(self.video_box)
-        vb_lay.setContentsMargins(0, 0, 0, 0)
-        vb_lay.setSpacing(0)
-
-        # 视频画面区（MpvVideoWidget 缓冲池 + 居中暂停悬浮大按钮 + 悬浮动态封面加载层）
-        self.video_stage = QWidget()
-        vs_lay = QStackedLayout(self.video_stage)
-        vs_lay.setStackingMode(QStackedLayout.StackAll)
-        vs_lay.setContentsMargins(0, 0, 0, 0)
-
-        self.video_pool: Dict[int, MpvVideoWidget] = {}
-        self.mpv_widget: Optional[MpvVideoWidget] = None
+        # Page 1: WebView2 + hls.js 缓冲池页
         self.video_stack = QStackedWidget()
-        self.video_stack.setMinimumSize(760, 400)
-        self.video_stack.setStyleSheet("background-color: #05070B;")
-
-        # 暂停时画面正中央的悬浮大播放按钮（点击大按钮或画面任意位置均可恢复播放）
-        self.center_pause_wrap = QWidget()
-        self.center_pause_wrap.setStyleSheet("background: transparent;")
-        self.center_pause_wrap.setCursor(Qt.PointingHandCursor)
-        self.center_pause_wrap.mousePressEvent = (
-            lambda ev: (ev.button() == Qt.LeftButton) and self._toggle_play()
-        )
-        cp_lay = QVBoxLayout(self.center_pause_wrap)
-        cp_lay.setContentsMargins(0, 0, 0, 0)
-        cp_lay.setAlignment(Qt.AlignCenter)
-        self.center_play_btn = PlayerIconButton("play", size=68, accent=True, parent=self.center_pause_wrap)
-        self.center_play_btn.setStyleSheet(
-            "QPushButton { background-color: rgba(15, 20, 32, 195); border: 2px solid rgba(102, 192, 244, 210); border-radius: 34px; }"
-            "QPushButton:hover { background-color: rgba(59, 130, 246, 225); border-color: #FFFFFF; }"
-        )
-        self.center_play_btn.clicked.connect(self._toggle_play)
-        cp_lay.addWidget(self.center_play_btn, 0, Qt.AlignCenter)
-        self.center_pause_wrap.hide()
-
-        # 播放中/跳转时若触发网络缓冲，在画面正中央悬浮轻量级加载提示
-        self.buf_overlay = QWidget()
-        self.buf_overlay.setStyleSheet("background: transparent;")
-        self.buf_overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        bo_lay = QVBoxLayout(self.buf_overlay)
-        bo_lay.setContentsMargins(0, 0, 0, 0)
-        bo_lay.setAlignment(Qt.AlignCenter)
-        buf_pill = QFrame()
-        buf_pill.setStyleSheet(
-            "QFrame { background-color: rgba(12, 16, 26, 200); border: 1px solid rgba(102, 192, 244, 130); border-radius: 14px; }"
-        )
-        bp_lay = QHBoxLayout(buf_pill)
-        bp_lay.setContentsMargins(16, 10, 18, 10)
-        bp_lay.setSpacing(10)
-        self.buf_spinner = LoadingSpinner(22, buf_pill)
-        buf_txt = QLabel("正在缓冲...")
-        buf_txt.setStyleSheet("background: transparent; border: none; color: #F1F5F9; font-size: 12px; font-weight: 600;")
-        bp_lay.addWidget(self.buf_spinner)
-        bp_lay.addWidget(buf_txt)
-        bo_lay.addWidget(buf_pill, 0, Qt.AlignCenter)
-        self.buf_overlay.hide()
-
-        # 封面预加载层（内嵌动态旋转圆环，开播首帧到达后自动隐藏）
-        self.poster_wrap = QLabel()
-        self.poster_lbl = self.poster_wrap
-        self.poster_lbl.setMinimumSize(1, 1)
-        self.poster_lbl.setAlignment(Qt.AlignCenter)
-        self.poster_lbl.setStyleSheet(
-            "background-color: #07090E; border-top-left-radius: 12px; border-top-right-radius: 12px;"
-        )
-
-        pw_lay = QVBoxLayout(self.poster_lbl)
-        pw_lay.setContentsMargins(0, 0, 0, 0)
-        pw_lay.setAlignment(Qt.AlignCenter)
-
-        loading_card = QFrame()
-        loading_card.setStyleSheet(
-            "QFrame { background-color: rgba(12, 16, 26, 215); border: 1px solid rgba(102, 192, 244, 140); "
-            "border-radius: 16px; }"
-        )
-        lc_lay = QVBoxLayout(loading_card)
-        lc_lay.setContentsMargins(24, 16, 24, 16)
-        lc_lay.setSpacing(10)
-        lc_lay.setAlignment(Qt.AlignCenter)
-
-        self.spinner = LoadingSpinner(34, loading_card)
-        self.poster_hint = QLabel("正在缓冲视频...")
-        self.poster_hint.setAlignment(Qt.AlignCenter)
-        self.poster_hint.setStyleSheet(
-            "background: transparent; border: none; color: #F1F5F9; font-size: 13px; font-weight: 600;"
-        )
-        lc_lay.addWidget(self.spinner, 0, Qt.AlignCenter)
-        lc_lay.addWidget(self.poster_hint, 0, Qt.AlignCenter)
-        pw_lay.addWidget(loading_card, 0, Qt.AlignCenter)
-
-        vs_lay.addWidget(self.video_stack)
-        vs_lay.addWidget(self.center_pause_wrap)
-        vs_lay.addWidget(self.buf_overlay)
-        vs_lay.addWidget(self.poster_wrap)
-        self.poster_wrap.raise_()
-        vb_lay.addWidget(self.video_stage, 1)
-
-        # Steam 经典底部细控制条（紧贴视频下方）
-        self.ctrl_bar = QFrame()
-        self.ctrl_bar.setFixedHeight(42)
-        self.ctrl_bar.setStyleSheet(
-            "QFrame { background-color: #121824; border-top: 1px solid #1E293B; "
-            "border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; }"
-        )
-        cb_lay = QHBoxLayout(self.ctrl_bar)
-        cb_lay.setContentsMargins(12, 4, 14, 4)
-        cb_lay.setSpacing(10)
-
-        self.play_btn = PlayerIconButton("pause", size=28, accent=False)
-        self.play_btn.setStyleSheet(
-            "QPushButton { background-color: rgba(102, 192, 244, 38); border: 1px solid #3B82F6; border-radius: 6px; }"
-            "QPushButton:hover { background-color: rgba(102, 192, 244, 72); }"
-        )
-        self.play_btn.clicked.connect(self._toggle_play)
-
-        self.seek_slider = ClickableSlider(Qt.Horizontal)
-        self.seek_slider.setRange(0, 1000)
-        self.seek_slider.setValue(0)
-        self.seek_slider.enable_buffer_display(True)
-        self.seek_slider.setCursor(Qt.PointingHandCursor)
-        self.seek_slider.setStyleSheet(
-            "QSlider::groove:horizontal { height: 4px; background: #263248; border-radius: 2px; }"
-            "QSlider::sub-page:horizontal { background: #66C0F4; border-radius: 2px; }"
-            "QSlider::handle:horizontal { width: 11px; height: 11px; margin: -4px 0; border-radius: 5px; background: #66C0F4; }"
-            "QSlider::handle:horizontal:hover { width: 13px; height: 13px; margin: -5px 0; border-radius: 6px; background: #FFFFFF; }"
-        )
-        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
-        self.seek_slider.sliderReleased.connect(self._on_seek_released)
-        self.seek_slider.seek_requested.connect(self._on_seek_to)
-
-        self.time_lbl = QLabel("00:00 / 00:00")
-        self.time_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600; background: transparent;")
-
-        self.vol_btn = PlayerIconButton("volume", size=26, accent=False)
-        self.vol_btn.clicked.connect(self._toggle_mute)
-
-        self.vol_slider = ClickableSlider(Qt.Horizontal)
-        self.vol_slider.setFixedWidth(70)
-        self.vol_slider.setRange(0, 100)
-        self.vol_slider.setValue(80)
-        self.vol_slider.setCursor(Qt.PointingHandCursor)
-        self.vol_slider.setStyleSheet(
-            "QSlider::groove:horizontal { height: 4px; background: #263248; border-radius: 2px; }"
-            "QSlider::sub-page:horizontal { background: #66C0F4; border-radius: 2px; }"
-            "QSlider::handle:horizontal { width: 10px; height: 10px; margin: -3px 0; border-radius: 5px; background: #E2E8F0; }"
-        )
-        self.vol_slider.valueChanged.connect(self._on_vol_changed)
-        self.vol_slider.seek_requested.connect(self._on_vol_changed)
-
-        cb_lay.addWidget(self.play_btn)
-        cb_lay.addWidget(self.seek_slider, 1)
-        cb_lay.addWidget(self.time_lbl)
-        cb_lay.addWidget(self.vol_btn)
-        cb_lay.addWidget(self.vol_slider)
-        vb_lay.addWidget(self.ctrl_bar)
-        self.stack.addWidget(self.video_box)
+        self.video_stack.setMinimumSize(760, 440)
+        self.video_stack.setStyleSheet("background-color: #090C12; border-radius: 12px;")
+        self.stack.addWidget(self.video_stack)
 
         # 底部横向缩略图快速切换栏
         self.thumb_scroll = _StripScrollArea()
@@ -1291,11 +743,6 @@ class MediaViewerDialog(FramelessDialog):
 
         self._load_current()
 
-    @staticmethod
-    def _fmt_time(sec: float) -> str:
-        s = max(0, int(sec))
-        return f"{s // 60:02d}:{s % 60:02d}"
-
     def _build_thumb_strip(self) -> None:
         for idx, item in enumerate(self.media_items):
             btn = QPushButton()
@@ -1303,11 +750,10 @@ class MediaViewerDialog(FramelessDialog):
             btn.setCursor(Qt.PointingHandCursor)
             btn.setStyleSheet(
                 "QPushButton { background-color: #171E2E; border: 1px solid #2A3447; border-radius: 8px; padding: 0; }"
-                "QPushButton:hover { border-color: #60A5FA; }"
+                "QPushButton:hover { border-color: #3B82F6; }"
             )
             btn.clicked.connect(lambda _=False, i=idx: self._jump_to(i))
 
-            # 缩略图内部用 QLabel 铺满图像 + 视频角标
             lay = QVBoxLayout(btn)
             lay.setContentsMargins(2, 2, 2, 2)
             pic_lbl = QLabel()
@@ -1365,7 +811,7 @@ class MediaViewerDialog(FramelessDialog):
             else:
                 btn.setStyleSheet(
                     "QPushButton { background-color: #171E2E; border: 1px solid #2A3447; border-radius: 8px; padding: 0; }"
-                    "QPushButton:hover { border-color: #60A5FA; }"
+                    "QPushButton:hover { border-color: #3B82F6; }"
                 )
 
     def _jump_to(self, idx: int) -> None:
@@ -1384,7 +830,6 @@ class MediaViewerDialog(FramelessDialog):
             self._next()
 
     def wheelEvent(self, event) -> None:
-        # 主预览区域上下滚动直接切换上一张/下一张；底部缩略图栏交由 _StripScrollArea 自行横向滚动
         if not self.thumb_scroll.geometry().contains(self.thumb_scroll.parentWidget().mapFrom(self, event.pos())):
             dy = event.angleDelta().y()
             if dy != 0:
@@ -1393,174 +838,18 @@ class MediaViewerDialog(FramelessDialog):
                 return
         super().wheelEvent(event)
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._refresh_poster_pixmap()
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._refresh_poster_pixmap()
-        QTimer.singleShot(0, self._refresh_poster_pixmap)
-
-    def _refresh_poster_pixmap(self) -> None:
-        if self._poster_pixmap and not self._poster_pixmap.isNull() and self.poster_lbl.width() > 50:
-            scaled = self._poster_pixmap.scaled(
-                self.poster_lbl.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-            )
-            self.poster_lbl.setPixmap(scaled)
+    def _on_vol_sync(self, vol: int) -> None:
+        self._volume = vol
 
     def _get_or_create_video(self, idx: int) -> tuple:
         if idx in self.video_pool:
             return self.video_pool[idx], False
-        w = MpvVideoWidget()
-        w.setMinimumSize(760, 400)
-        w.clicked.connect(self._toggle_play)
+        w = WebViewVideoWidget()
         w.wheel_scrolled.connect(self._on_main_wheel)
-        w.time_changed.connect(lambda pos, i=idx: self._on_time_changed(pos, i))
-        w.duration_changed.connect(lambda dur, i=idx: self._on_duration_changed(dur, i))
-        w.pause_changed.connect(lambda paused, i=idx: self._on_pause_changed(paused, i))
-        w.eof_changed.connect(lambda eof, i=idx: self._on_eof_changed(eof, i))
-        w.cache_changed.connect(lambda ranges, i=idx: self._on_cache_changed(ranges, i))
-        w.buffering_changed.connect(lambda buf, i=idx: self._on_buffering_changed(buf, i))
+        w.volume_changed.connect(self._on_vol_sync)
         self.video_pool[idx] = w
         self.video_stack.addWidget(w)
         return w, True
-
-    def _show_buf_overlay(self) -> None:
-        if not sip.isdeleted(self) and not self.poster_wrap.isVisible():
-            self.buf_spinner.start()
-            self.buf_overlay.show()
-            self.buf_overlay.raise_()
-
-    def _on_buffering_changed(self, buffering: bool, src_idx: int = -1) -> None:
-        if sip.isdeleted(self) or (src_idx != -1 and src_idx != self.index):
-            return
-        if buffering and not self.poster_wrap.isVisible():
-            if not self._buf_show_timer.isActive() and not self.buf_overlay.isVisible():
-                self._buf_show_timer.start(200)
-        else:
-            self._buf_show_timer.stop()
-            self.buf_spinner.stop()
-            self.buf_overlay.hide()
-
-    def _on_cache_changed(self, ranges: list, src_idx: int = -1) -> None:
-        if sip.isdeleted(self) or (src_idx != -1 and src_idx != self.index):
-            return
-        if self._duration <= 0 or not ranges:
-            self.seek_slider.set_buffered_ranges([])
-            return
-        norm = []
-        for seg in ranges:
-            if isinstance(seg, dict):
-                s_sec = float(seg.get("start", 0.0))
-                e_sec = float(seg.get("end", 0.0))
-                # 若尚未缓冲至文件末尾，保守预留 1.0s 音画对齐余量避免虚标边缘
-                if e_sec < self._duration - 0.8:
-                    e_sec = max(s_sec, e_sec - 1.0)
-                s = s_sec / self._duration
-                e = e_sec / self._duration
-                if e > s:
-                    norm.append((s, e))
-        self.seek_slider.set_buffered_ranges(norm)
-
-    def _on_time_changed(self, pos: float, src_idx: int = -1) -> None:
-        if sip.isdeleted(self) or (src_idx != -1 and src_idx != self.index):
-            return
-        if pos > 0.02:
-            self._load_timeout_timer.stop()
-            self.spinner.stop()
-            if self.poster_wrap.isVisible():
-                self.poster_wrap.hide()
-                p = self.mpv_widget.player if self.mpv_widget else None
-                paused = bool(p.pause) if p else False
-                self.center_pause_wrap.setVisible(paused)
-        if not self._seeking and not self._seek_hold and self._duration > 0:
-            self.seek_slider.blockSignals(True)
-            self.seek_slider.setValue(int((pos / self._duration) * 1000))
-            self.seek_slider.blockSignals(False)
-        self.time_lbl.setText(f"{self._fmt_time(pos)} / {self._fmt_time(self._duration)}")
-
-    def _on_duration_changed(self, dur: float, src_idx: int = -1) -> None:
-        if not sip.isdeleted(self) and dur > 0 and (src_idx == -1 or src_idx == self.index):
-            self._duration = dur
-
-    def _on_pause_changed(self, paused: bool, src_idx: int = -1) -> None:
-        if sip.isdeleted(self) or (src_idx != -1 and src_idx != self.index):
-            return
-        self.play_btn.set_icon_kind("play" if paused else "pause")
-        if not self.poster_wrap.isVisible():
-            self.center_pause_wrap.setVisible(paused)
-            if paused:
-                self.center_pause_wrap.raise_()
-
-    def _on_eof_changed(self, eof: bool, src_idx: int = -1) -> None:
-        if eof and not sip.isdeleted(self) and (src_idx == -1 or src_idx == self.index):
-            self.play_btn.set_icon_kind("play")
-            if not self.poster_wrap.isVisible():
-                self.center_pause_wrap.show()
-                self.center_pause_wrap.raise_()
-
-    def _toggle_play(self) -> None:
-        p = self.mpv_widget.player if self.mpv_widget else None
-        if p:
-            if p.eof_reached:
-                p.seek(0, reference="absolute")
-                p.pause = False
-            else:
-                p.pause = not bool(p.pause)
-
-    def _on_seek_released(self) -> None:
-        self._seeking = False
-        self._on_seek_to(self.seek_slider.value())
-
-    def _poll_cache_ranges(self) -> None:
-        if sip.isdeleted(self) or self.stack.currentIndex() != 1 or not self.mpv_widget:
-            return
-        p = self.mpv_widget.player
-        if p and self._duration > 0:
-            try:
-                cs = p.demuxer_cache_state
-                if isinstance(cs, dict):
-                    self._on_cache_changed(cs.get("seekable-ranges") or [], self.index)
-            except Exception:
-                pass
-
-    def _on_seek_to(self, slider_val: int) -> None:
-        p = self.mpv_widget.player if self.mpv_widget else None
-        if p and self._duration > 0:
-            target = min((slider_val / 1000.0) * self._duration, max(0.0, self._duration - 0.35))
-            self._seek_hold = True
-            QTimer.singleShot(350, lambda: (not sip.isdeleted(self)) and setattr(self, "_seek_hold", False))
-            try:
-                was_eof = bool(p.eof_reached)
-                p.command("seek", f"{target:.3f}", "absolute")
-                if was_eof:
-                    p.pause = False
-            except Exception:
-                pass
-
-    def _toggle_mute(self) -> None:
-        self._muted = not self._muted
-        if self._muted:
-            self._last_vol = max(10, self.vol_slider.value())
-            self.vol_slider.setValue(0)
-            self.vol_btn.set_icon_kind("mute")
-        else:
-            self.vol_slider.setValue(self._last_vol)
-            self.vol_btn.set_icon_kind("volume")
-
-    def _on_vol_changed(self, val: int) -> None:
-        for w in self.video_pool.values():
-            if w.player:
-                w.player.volume = val
-                w.player.mute = (val == 0)
-        self._muted = (val == 0)
-        self.vol_btn.set_icon_kind("mute" if val == 0 else "volume")
-
-    def _on_load_timeout(self) -> None:
-        if not sip.isdeleted(self) and self.poster_wrap.isVisible():
-            self.spinner.stop()
-            self.poster_hint.setText("视频缓冲较慢或网络超时，可滚轮切换下一个")
 
     def _prev(self) -> None:
         if self.index > 0:
@@ -1577,23 +866,14 @@ class MediaViewerDialog(FramelessDialog):
             self._prev()
         elif event.key() == Qt.Key_Right:
             self._next()
-        elif event.key() == Qt.Key_Space and self.stack.currentIndex() == 1:
-            self._toggle_play()
+        elif event.key() == Qt.Key_Space and self.stack.currentIndex() == 1 and self.cur_video:
+            self.cur_video.toggle_play()
         else:
             super().keyPressEvent(event)
 
     def _load_current(self) -> None:
-        if self.mpv_widget and self.mpv_widget.player:
-            try:
-                self.mpv_widget.player.pause = True
-            except Exception:
-                pass
-        self._load_timeout_timer.stop()
-        self.spinner.stop()
-        self._buf_show_timer.stop()
-        self.buf_spinner.stop()
-        self.buf_overlay.hide()
-        self.center_pause_wrap.hide()
+        if self.cur_video:
+            self.cur_video.pause_video()
         self._update_strip_highlight()
 
         item = self.media_items[self.index]
@@ -1606,87 +886,16 @@ class MediaViewerDialog(FramelessDialog):
         if kind == "video":
             self.stack.setCurrentIndex(1)
             w, is_new = self._get_or_create_video(self.index)
-            self.mpv_widget = w
+            self.cur_video = w
             self.video_stack.setCurrentWidget(w)
-
-            p = w.player
-            if p:
-                p.volume = self.vol_slider.value()
-                p.mute = (self.vol_slider.value() == 0)
-
-            already_started = False
-            if not is_new and p:
-                try:
-                    t_pos = p.time_pos or 0.0
-                    dur = p.duration or 0.0
-                    if dur > 0 or t_pos > 0.02:
-                        already_started = True
-                        self._duration = float(dur)
-                        if p.eof_reached:
-                            p.seek(0, reference="absolute")
-                            t_pos = 0.0
-                        p.pause = False
-                        self.play_btn.set_icon_kind("pause")
-                        self.seek_slider.blockSignals(True)
-                        self.seek_slider.setValue(int((t_pos / dur) * 1000) if dur > 0 else 0)
-                        self.seek_slider.blockSignals(False)
-                        self.time_lbl.setText(f"{self._fmt_time(t_pos)} / {self._fmt_time(dur)}")
-                        cs = p.demuxer_cache_state
-                        if isinstance(cs, dict):
-                            self._on_cache_changed(cs.get("seekable-ranges") or [], self.index)
-                except Exception:
-                    already_started = False
-
-            if already_started:
-                self.poster_wrap.hide()
+            if is_new:
+                w.load_video(item.get("url", ""), item.get("thumb", ""), volume=self._volume)
             else:
-                self._duration = 0.0
-                self.seek_slider.setValue(0)
-                self.seek_slider.set_buffered_ranges([])
-                self.time_lbl.setText("00:00 / 00:00")
-                self.play_btn.set_icon_kind("pause")
-                self.poster_wrap.show()
-                self.poster_wrap.raise_()
-                self.poster_hint.setText("正在缓冲视频...")
-                self.spinner.start()
-                self._load_timeout_timer.start(14000)
-                self._load_video_poster(item.get("thumb", ""))
-                if is_new:
-                    w.play_url(item.get("url", ""))
-                elif p:
-                    w.play_url(item.get("url", ""))
+                w.set_volume(self._volume)
+                w.resume_video()
         else:
             self.stack.setCurrentIndex(0)
             self._load_image(item.get("url", ""))
-
-    def _load_video_poster(self, thumb_url: str) -> None:
-        self._poster_pixmap = None
-        self.poster_lbl.setPixmap(QPixmap())
-        if not thumb_url:
-            return
-        cache_file = IMAGE_CACHE_DIR / f"{hashlib.md5(thumb_url.encode('utf-8')).hexdigest()}.jpg"
-        if cache_file.is_file():
-            pix = QPixmap(str(cache_file))
-            if not pix.isNull():
-                self._poster_pixmap = pix
-                self._refresh_poster_pixmap()
-                return
-
-        def _fetch():
-            r = _get_img_session().get(thumb_url, timeout=8)
-            r.raise_for_status()
-            cache_file.write_bytes(r.content)
-            return r.content
-
-        def _ok(data: bytes):
-            if sip.isdeleted(self):
-                return
-            pix = QPixmap()
-            if pix.loadFromData(data):
-                self._poster_pixmap = pix
-                self._refresh_poster_pixmap()
-
-        run_async(_fetch, on_success=_ok)
 
     def _show_image_bytes(self, url: str, data: bytes) -> None:
         if sip.isdeleted(self):
@@ -1729,22 +938,18 @@ class MediaViewerDialog(FramelessDialog):
             on_error=lambda _: (not sip.isdeleted(self)) and self.img_lbl.setText("高清大图加载失败"),
         )
 
-    def _shutdown_mpv(self) -> None:
-        self._cache_poll_timer.stop()
-        self._load_timeout_timer.stop()
-        self._buf_show_timer.stop()
-        self.buf_spinner.stop()
+    def _shutdown_videos(self) -> None:
         for w in self.video_pool.values():
             w.shutdown()
         self.video_pool.clear()
-        self.mpv_widget = None
+        self.cur_video = None
 
     def done(self, r: int) -> None:
-        self._shutdown_mpv()
+        self._shutdown_videos()
         super().done(r)
 
     def closeEvent(self, event) -> None:
-        self._shutdown_mpv()
+        self._shutdown_videos()
         super().closeEvent(event)
 
 
