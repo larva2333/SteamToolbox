@@ -30,13 +30,7 @@ jobs:
 
       - name: Build single-file executable with PyInstaller
         run: |
-          pyinstaller --noconfirm --clean --windowed --onefile `
-            --name SteamToolbox `
-            --icon assets/app.ico `
-            --add-data "assets;assets" `
-            --add-data "bin;bin" `
-            --hidden-import ui.player_worker `
-            main.py
+          pyinstaller --noconfirm --clean SteamToolbox.spec
 
       - name: Rename release executable
         shell: pwsh
