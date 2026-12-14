@@ -34,6 +34,28 @@ _HLS_INFLIGHT: Dict[str, Future] = {}
 _HLS_NEXT_SEGS: Dict[str, List[str]] = {}
 _PROXY_TLS = threading.local()
 
+_IPC_LOCK = threading.Lock()
+_IPC_CMDS: List[Dict] = []
+_IPC_EVENTS: List[Dict] = []
+
+
+def push_player_cmd(cmd: Dict) -> None:
+    with _IPC_LOCK:
+        _IPC_CMDS.append(cmd)
+
+
+def pop_player_events() -> List[Dict]:
+    with _IPC_LOCK:
+        ev = list(_IPC_EVENTS)
+        _IPC_EVENTS.clear()
+        return ev
+
+
+def clear_player_ipc() -> None:
+    with _IPC_LOCK:
+        _IPC_CMDS.clear()
+        _IPC_EVENTS.clear()
+
 # 全局复用单个 WebView2 Environment，避免多实例并发争抢 userDataFolder 锁造成死机
 _SHARED_ENV_PTR: Optional[int] = None
 _ENV_CREATING = False
@@ -849,6 +871,33 @@ def _ensure_http_server() -> int:
                             self.end_headers()
                         except Exception:
                             pass
+                elif u.path == "/cmd_pull":
+                    with _IPC_LOCK:
+                        cmds = list(_IPC_CMDS)
+                        _IPC_CMDS.clear()
+                    body = json.dumps(cmds).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:
+                u = urlparse(self.path)
+                if u.path == "/event":
+                    try:
+                        ln = int(self.headers.get("Content-Length", "0"))
+                        raw = self.rfile.read(ln) if ln > 0 else b"{}"
+                        ev = json.loads(raw.decode("utf-8"))
+                        with _IPC_LOCK:
+                            _IPC_EVENTS.append(ev)
+                    except Exception:
+                        pass
+                    self.send_response(204)
+                    self.end_headers()
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -945,11 +994,15 @@ def _acquire_shared_env(cb_fn: Callable[[int, Optional[int]], None]) -> None:
     loader.CreateCoreWebView2EnvironmentWithOptions(None, str(udir), None, cb.ptr)
 
 
+def ensure_player_server() -> int:
+    """在主进程仅启动本地 HTTP 预取代理，不加载 WebView2 COM，完全隔离避免主界面卡死。"""
+    return _ensure_http_server()
+
+
 def warmup_webview2() -> None:
-    """在打开游戏详情页时静默预热 WebView2 环境，点开视频即可秒连。"""
+    """仅预热本地 HTTP 服务，不再在主进程初始化 WebView2 COM。"""
     try:
         _ensure_http_server()
-        _acquire_shared_env(lambda _hr, _env: None)
     except Exception:
         pass
 
@@ -959,11 +1012,12 @@ class WebViewVideoWidget(QWidget):
 
     wheel_scrolled = pyqtSignal(int)
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: Optional[QWidget] = None, port: Optional[int] = None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WA_NativeWindow, True)
-        self.setMinimumSize(760, 440)
+        self.setMinimumSize(320, 240)
         self.setStyleSheet("background-color: #090C12; border-radius: 12px;")
+        self._port = port
         self._ctrl_ptr: Optional[int] = None
         self._wv_ptr: Optional[int] = None
         self._page_ready = False
@@ -997,7 +1051,7 @@ class WebViewVideoWidget(QWidget):
         _vcall(self._wv_ptr, 34, ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64))(
             self._wv_ptr, cb_msg.ptr, ctypes.byref(tok)
         )
-        port = _ensure_http_server()
+        port = self._port or _ensure_http_server()
         _vcall(self._wv_ptr, 5, ctypes.HRESULT, wintypes.LPCWSTR)(self._wv_ptr, f"http://127.0.0.1:{port}/player.html")
 
     def _on_web_message(self, _sender, args) -> None:
@@ -1055,7 +1109,7 @@ class WebViewVideoWidget(QWidget):
             return
         play_src = url
         if ".m3u8" in url and url.startswith(("http://", "https://")):
-            port = _ensure_http_server()
+            port = self._port or _ensure_http_server()
             play_src = f"http://127.0.0.1:{port}/proxy?url={quote(url, safe='')}"
         self.exec_js(f"window.__openSlot && window.__openSlot({int(idx)}, {json.dumps(play_src)}, {json.dumps(thumb)})")
 

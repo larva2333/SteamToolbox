@@ -2,6 +2,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 import threading
 import webbrowser
 from pathlib import Path
@@ -27,7 +29,14 @@ from PyQt5.QtWidgets import (
 )
 
 from config import DEFAULT_CACHE_DIR, IMAGE_CACHE_DIR, config
-from ui.webview_player import WebViewVideoWidget, prefetch_hls_video, warmup_webview2
+from ui.webview_player import (
+    clear_player_ipc,
+    ensure_player_server,
+    pop_player_events,
+    prefetch_hls_video,
+    push_player_cmd,
+    warmup_webview2,
+)
 
 
 class WorkerSignals(QObject):
@@ -688,7 +697,9 @@ class MediaViewerDialog(FramelessDialog):
         self.index = max(0, min(start_index, len(media_items) - 1))
         self._wheel_locked = False
         self._thumb_btns: List[QPushButton] = []
-        self.video_widget: Optional[WebViewVideoWidget] = None
+        self._player_proc: Optional[subprocess.Popen] = None
+        self._server_port: Optional[int] = None
+        clear_player_ipc()
 
         host = parent.window() if parent else None
         top_host = host
@@ -715,10 +726,16 @@ class MediaViewerDialog(FramelessDialog):
         self.img_lbl.setStyleSheet("background-color: #07090E; border-radius: 12px; color: #94A3B8;")
         self.stack.addWidget(self.img_lbl)
 
-        # Page 1: 单个 WebView2 + hls.js 多槽位播放器页
-        self.video_widget = WebViewVideoWidget()
-        self.video_widget.wheel_scrolled.connect(self._on_main_wheel)
-        self.stack.addWidget(self.video_widget)
+        # Page 1: 独立进程 WebView2 视频占位容器（子进程窗口精确贴合在上方，物理隔离杜绝卡死）
+        self.video_placeholder = QLabel("正在启动独立播放器...")
+        self.video_placeholder.setAlignment(Qt.AlignCenter)
+        self.video_placeholder.setMinimumSize(760, 440)
+        self.video_placeholder.setStyleSheet("background-color: #090C12; border-radius: 12px; color: #94A3B8;")
+        self.stack.addWidget(self.video_placeholder)
+
+        self._ev_timer = QTimer(self)
+        self._ev_timer.timeout.connect(self._poll_player_events)
+        self._ev_timer.start(60)
 
         # 底部横向缩略图快速切换栏
         self.thumb_scroll = _StripScrollArea()
@@ -851,10 +868,53 @@ class MediaViewerDialog(FramelessDialog):
             self._prev()
         elif event.key() == Qt.Key_Right:
             self._next()
-        elif event.key() == Qt.Key_Space and self.stack.currentIndex() == 1 and self.video_widget:
-            self.video_widget.toggle_play()
+        elif event.key() == Qt.Key_Space and self.stack.currentIndex() == 1 and self._player_proc:
+            push_player_cmd({"op": "toggle"})
         else:
             super().keyPressEvent(event)
+
+    def _poll_player_events(self) -> None:
+        if sip.isdeleted(self):
+            return
+        for ev in pop_player_events():
+            if ev.get("type") == "wheel":
+                self._on_main_wheel(int(ev.get("dy", 0)))
+
+    def _video_screen_rect(self) -> tuple:
+        tl = self.video_placeholder.mapToGlobal(QPoint(0, 0))
+        return tl.x(), tl.y(), max(320, self.video_placeholder.width()), max(240, self.video_placeholder.height())
+
+    def _sync_player_geom(self) -> None:
+        if self._player_proc and self._player_proc.poll() is None and self.stack.currentIndex() == 1:
+            x, y, w, h = self._video_screen_rect()
+            push_player_cmd({"op": "geom", "x": x, "y": y, "w": w, "h": h})
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(20, self._sync_player_geom)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_player_geom()
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._sync_player_geom()
+
+    def _ensure_player_proc(self, idx: int, url: str, thumb: str) -> None:
+        if self._player_proc and self._player_proc.poll() is None:
+            self._sync_player_geom()
+            push_player_cmd({"op": "open", "idx": idx, "url": url, "thumb": thumb})
+            return
+        port = self._server_port or ensure_player_server()
+        self._server_port = port
+        x, y, w, h = self._video_screen_rect()
+        worker_script = str(Path(__file__).resolve().parent / "player_worker.py")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._player_proc = subprocess.Popen(
+            [sys.executable, worker_script, str(port), str(x), str(y), str(w), str(h), str(idx), url, thumb],
+            creationflags=flags,
+        )
 
     def _load_current(self) -> None:
         self._update_strip_highlight()
@@ -866,12 +926,17 @@ class MediaViewerDialog(FramelessDialog):
         suffix = f" · {title}" if title else ""
         self._title_lbl.setText(f"{kind_tag}  ({self.index + 1} / {len(self.media_items)}){suffix}")
 
-        if kind == "video" and self.video_widget:
+        if kind == "video":
             self.stack.setCurrentIndex(1)
-            self.video_widget.open_slot(self.index, item.get("url", ""), item.get("thumb", ""))
+            QTimer.singleShot(
+                10,
+                lambda i=self.index, u=item.get("url", ""), t=item.get("thumb", ""): (
+                    (not sip.isdeleted(self)) and self.stack.currentIndex() == 1 and self._ensure_player_proc(i, u, t)
+                ),
+            )
         else:
-            if self.video_widget:
-                self.video_widget.pause_video()
+            if self._player_proc and self._player_proc.poll() is None:
+                push_player_cmd({"op": "hide"})
             self.stack.setCurrentIndex(0)
             self._load_image(item.get("url", ""), item.get("thumb", ""))
             self._prefetch_neighbor_images()
@@ -950,9 +1015,20 @@ class MediaViewerDialog(FramelessDialog):
         )
 
     def _shutdown_videos(self) -> None:
-        if self.video_widget:
-            self.video_widget.shutdown()
-            self.video_widget = None
+        self._ev_timer.stop()
+        proc = self._player_proc
+        self._player_proc = None
+        if proc and proc.poll() is None:
+            push_player_cmd({"op": "quit"})
+
+            def _force_kill():
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                except Exception:
+                    pass
+
+            threading.Timer(0.6, _force_kill).start()
 
     def done(self, r: int) -> None:
         self._shutdown_videos()
