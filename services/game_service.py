@@ -174,7 +174,7 @@ def search_games(query: str) -> List[Dict[str, Any]]:
 
 
 def _prefer_akamai(url: str) -> str:
-    return url.replace("shared.fastly.steamstatic.com", "shared.akamai.steamstatic.com") if url else ""
+    return url.replace("shared.akamai.steamstatic.com", "shared.fastly.steamstatic.com") if url else ""
 
 
 def _get_meta_cache() -> Dict[str, Dict[str, str]]:
@@ -348,7 +348,7 @@ def fetch_game_chart(
                                 "appid": aid,
                                 "name": item.get("name") or f"App {aid}",
                                 "header_image": _prefer_akamai(img)
-                                or f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{aid}/header.jpg",
+                                or f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{aid}/header.jpg",
                             }
                         )
         except Exception:

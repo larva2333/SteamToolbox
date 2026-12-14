@@ -362,8 +362,9 @@ class StatusBadge(QLabel):
 
 
 _META_LOCK = threading.Lock()
-_NET_SEMAPHORE = threading.Semaphore(8)
+_NET_SEMAPHORE = threading.Semaphore(20)
 _THREAD_LOCAL = threading.local()
+QThreadPool.globalInstance().setMaxThreadCount(max(24, QThreadPool.globalInstance().maxThreadCount()))
 
 
 def _get_img_session() -> requests.Session:
@@ -371,7 +372,7 @@ def _get_img_session() -> requests.Session:
     if s is None:
         s = requests.Session()
         s.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0"})
-        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
         s.mount("https://", adapter)
         s.mount("http://", adapter)
         _THREAD_LOCAL.session = s
@@ -487,11 +488,11 @@ class CoverImageLabel(QLabel):
                 if url:
                     candidates.append(url)
 
-                # 优先尝试 akamai 镜像与已有候选 URL
+                # 优先尝试实测更快的 fastly 节点，akamai 作为兜底
                 expanded = []
                 for u in candidates:
-                    if "shared.fastly.steamstatic.com" in u:
-                        expanded.append(u.replace("shared.fastly.steamstatic.com", "shared.akamai.steamstatic.com"))
+                    if "shared.akamai.steamstatic.com" in u:
+                        expanded.append(u.replace("shared.akamai.steamstatic.com", "shared.fastly.steamstatic.com"))
                     expanded.append(u)
 
                 for u in expanded:
@@ -514,7 +515,7 @@ class CoverImageLabel(QLabel):
                         if entry.get("success") and isinstance(entry.get("data"), dict):
                             d = entry["data"]
                             real_url = d.get("header_image", "").replace(
-                                "shared.fastly.steamstatic.com", "shared.akamai.steamstatic.com"
+                                "shared.akamai.steamstatic.com", "shared.fastly.steamstatic.com"
                             )
                             real_name = d.get("name", "")
                             if real_url or real_name:
@@ -773,7 +774,7 @@ class MediaViewerDialog(FramelessDialog):
     def _load_strip_thumb(self, url: str, target_lbl: QLabel) -> None:
         if not url:
             return
-        cache_file = IMAGE_CACHE_DIR / f"strip_{hashlib.md5(url.encode('utf-8')).hexdigest()}.jpg"
+        cache_file = IMAGE_CACHE_DIR / f"{hashlib.md5(url.encode('utf-8')).hexdigest()}.jpg"
         if cache_file.is_file():
             pix = QPixmap(str(cache_file))
             if not pix.isNull():
@@ -872,7 +873,29 @@ class MediaViewerDialog(FramelessDialog):
             if self.video_widget:
                 self.video_widget.pause_video()
             self.stack.setCurrentIndex(0)
-            self._load_image(item.get("url", ""))
+            self._load_image(item.get("url", ""), item.get("thumb", ""))
+            self._prefetch_neighbor_images()
+
+    def _prefetch_neighbor_images(self) -> None:
+        for offset in (1, 2, -1):
+            ni = self.index + offset
+            if 0 <= ni < len(self.media_items):
+                it = self.media_items[ni]
+                if it.get("type") == "image":
+                    u = it.get("url", "")
+                    if u and u not in _IMAGE_VIEWER_CACHE:
+                        cf = IMAGE_CACHE_DIR / f"full_{hashlib.md5(u.encode('utf-8')).hexdigest()}.jpg"
+                        if not cf.is_file():
+                            def _pf(url=u, cache_f=cf):
+                                with _NET_SEMAPHORE:
+                                    r = _get_img_session().get(url, timeout=10)
+                                    if r.status_code == 200 and len(r.content) > 200:
+                                        _IMAGE_VIEWER_CACHE[url] = r.content
+                                        try:
+                                            cache_f.write_bytes(r.content)
+                                        except Exception:
+                                            pass
+                            run_async(_pf)
 
     def _show_image_bytes(self, url: str, data: bytes) -> None:
         if sip.isdeleted(self):
@@ -885,7 +908,7 @@ class MediaViewerDialog(FramelessDialog):
             scaled = pix.scaled(self.img_lbl.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.img_lbl.setPixmap(scaled)
 
-    def _load_image(self, url: str) -> None:
+    def _load_image(self, url: str, thumb_url: str = "") -> None:
         if url in _IMAGE_VIEWER_CACHE:
             self._show_image_bytes(url, _IMAGE_VIEWER_CACHE[url])
             return
@@ -896,23 +919,34 @@ class MediaViewerDialog(FramelessDialog):
             self._show_image_bytes(url, data)
             return
 
-        self.img_lbl.setText("正在加载高清大图...")
-        self.img_lbl.setPixmap(QPixmap())
+        # 优先使用已缓存的缩略图秒速占位铺底，避免黑屏干等
+        shown_placeholder = False
+        if thumb_url:
+            thumb_file = IMAGE_CACHE_DIR / f"{hashlib.md5(thumb_url.encode('utf-8')).hexdigest()}.jpg"
+            if thumb_file.is_file():
+                tpix = QPixmap(str(thumb_file))
+                if not tpix.isNull():
+                    self.img_lbl.setPixmap(tpix.scaled(self.img_lbl.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    shown_placeholder = True
+        if not shown_placeholder:
+            self.img_lbl.setText("正在加载高清大图...")
+            self.img_lbl.setPixmap(QPixmap())
 
         def _fetch() -> bytes:
-            r = _get_img_session().get(url, timeout=12)
-            r.raise_for_status()
-            _IMAGE_VIEWER_CACHE[url] = r.content
-            try:
-                cache_file.write_bytes(r.content)
-            except Exception:
-                pass
-            return r.content
+            with _NET_SEMAPHORE:
+                r = _get_img_session().get(url, timeout=12)
+                r.raise_for_status()
+                _IMAGE_VIEWER_CACHE[url] = r.content
+                try:
+                    cache_file.write_bytes(r.content)
+                except Exception:
+                    pass
+                return r.content
 
         run_async(
             _fetch,
             on_success=lambda data: self._show_image_bytes(url, data),
-            on_error=lambda _: (not sip.isdeleted(self)) and self.img_lbl.setText("高清大图加载失败"),
+            on_error=lambda _: (not sip.isdeleted(self) and not shown_placeholder) and self.img_lbl.setText("高清大图加载失败"),
         )
 
     def _shutdown_videos(self) -> None:
@@ -1288,17 +1322,17 @@ class GameDetailDialog(FramelessDialog):
                         "type": "video",
                         "url": video_url,
                         "thumb": (mv.get("thumbnail") or "").replace(
-                            "shared.fastly.steamstatic.com", "shared.akamai.steamstatic.com"
+                            "shared.akamai.steamstatic.com", "shared.fastly.steamstatic.com"
                         ),
                         "title": mv.get("name") or "宣传视频",
                     }
                 )
         for s in shots:
             full_url = (s.get("path_full") or s.get("path_thumbnail") or "").replace(
-                "shared.fastly.steamstatic.com", "shared.akamai.steamstatic.com"
+                "shared.akamai.steamstatic.com", "shared.fastly.steamstatic.com"
             )
             thumb_url = (s.get("path_thumbnail") or s.get("path_full") or "").replace(
-                "shared.fastly.steamstatic.com", "shared.akamai.steamstatic.com"
+                "shared.akamai.steamstatic.com", "shared.fastly.steamstatic.com"
             )
             media_items.append(
                 {
