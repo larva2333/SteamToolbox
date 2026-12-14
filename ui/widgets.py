@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import (
 )
 
 from config import DEFAULT_CACHE_DIR, IMAGE_CACHE_DIR, config
-from ui.webview_player import WebViewVideoWidget, warmup_webview2
+from ui.webview_player import WebViewVideoWidget, prefetch_hls_video, warmup_webview2
 
 
 class WorkerSignals(QObject):
@@ -1327,6 +1327,10 @@ class GameDetailDialog(FramelessDialog):
                         "title": mv.get("name") or "宣传视频",
                     }
                 )
+        for it in media_items:
+            if it["type"] == "video":
+                prefetch_hls_video(it["url"])
+                break
         for s in shots:
             full_url = (s.get("path_full") or s.get("path_thumbnail") or "").replace(
                 "shared.akamai.steamstatic.com", "shared.fastly.steamstatic.com"

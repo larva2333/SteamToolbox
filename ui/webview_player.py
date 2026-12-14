@@ -1,13 +1,18 @@
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 import json
 import os
+import re
 import shutil
 import threading
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, List, Optional
-from urllib.parse import urlparse
+from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
+import requests
+from requests.adapters import HTTPAdapter
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QWidget
@@ -18,6 +23,16 @@ _HLS_JS_BYTES: Optional[bytes] = None
 _HTTP_PORT: Optional[int] = None
 _HTTP_LOCK = threading.Lock()
 _WV2_DLL = None
+
+# 本地并发预取代理缓存（最多保留 48MB 分片，突破单路 CDN 限速）
+_HLS_POOL = ThreadingHTTPServer if False else ThreadPoolExecutor(max_workers=8)
+_HLS_CACHE_LOCK = threading.Lock()
+_HLS_MEM_CACHE: "OrderedDict[str, Tuple[bytes, str]]" = OrderedDict()
+_HLS_MEM_BYTES = 0
+_HLS_MEM_LIMIT = 48 * 1024 * 1024
+_HLS_INFLIGHT: Dict[str, Future] = {}
+_HLS_NEXT_SEGS: Dict[str, List[str]] = {}
+_PROXY_TLS = threading.local()
 
 # 全局复用单个 WebView2 Environment，避免多实例并发争抢 userDataFolder 锁造成死机
 _SHARED_ENV_PTR: Optional[int] = None
@@ -607,6 +622,185 @@ _PLAYER_HTML = """<!DOCTYPE html>
 """
 
 
+def _proxy_session() -> requests.Session:
+    s = getattr(_PROXY_TLS, "s", None)
+    if s is None:
+        s = requests.Session()
+        s.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0"})
+        ad = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        s.mount("https://", ad)
+        s.mount("http://", ad)
+        _PROXY_TLS.s = s
+    return s
+
+
+def _cache_put(url: str, data: bytes, ctype: str) -> None:
+    global _HLS_MEM_BYTES
+    if len(data) > 12 * 1024 * 1024:
+        return
+    with _HLS_CACHE_LOCK:
+        if url in _HLS_MEM_CACHE:
+            old, _ = _HLS_MEM_CACHE.pop(url)
+            _HLS_MEM_BYTES -= len(old)
+        _HLS_MEM_CACHE[url] = (data, ctype)
+        _HLS_MEM_BYTES += len(data)
+        while _HLS_MEM_BYTES > _HLS_MEM_LIMIT and _HLS_MEM_CACHE:
+            _, (old, _) = _HLS_MEM_CACHE.popitem(last=False)
+            _HLS_MEM_BYTES -= len(old)
+
+
+def _rewrite_m3u8(text: str, base_url: str, port: int) -> bytes:
+    lines = text.splitlines()
+    out = []
+    segs: List[str] = []
+    uri_re = re.compile(r'URI="([^"]+)"')
+
+    def _to_proxy(abs_u: str) -> str:
+        return f"http://127.0.0.1:{port}/proxy?url={quote(abs_u, safe='')}"
+
+    for ln in lines:
+        st = ln.strip()
+        if not st:
+            out.append(ln)
+            continue
+        if st.startswith("#"):
+            if 'URI="' in st:
+                def _rep(m):
+                    abs_u = urljoin(base_url, m.group(1))
+                    if "#EXT-X-MAP" in st:
+                        segs.insert(0, abs_u)
+                    return f'URI="{_to_proxy(abs_u)}"'
+                out.append(uri_re.sub(_rep, ln))
+            else:
+                out.append(ln)
+        else:
+            abs_u = urljoin(base_url, st)
+            if ".m3u8" not in abs_u:
+                segs.append(abs_u)
+            out.append(_to_proxy(abs_u))
+
+    if len(segs) > 1:
+        with _HLS_CACHE_LOCK:
+            for i, su in enumerate(segs):
+                _HLS_NEXT_SEGS[su] = segs[i + 1 : i + 3]
+    return "\n".join(out).encode("utf-8")
+
+
+def _fetch_raw(url: str) -> Tuple[bytes, str]:
+    r = _proxy_session().get(url, timeout=12)
+    r.raise_for_status()
+    ctype = r.headers.get("Content-Type", "application/octet-stream")
+    return r.content, ctype
+
+
+def _get_or_fetch(url: str, port: int, trigger_next: bool = True) -> Tuple[bytes, str]:
+    with _HLS_CACHE_LOCK:
+        hit = _HLS_MEM_CACHE.get(url)
+        if hit:
+            _HLS_MEM_CACHE.move_to_end(url)
+            fut = None
+        else:
+            fut = _HLS_INFLIGHT.get(url)
+            if fut is None:
+                fut = _HLS_POOL.submit(_fetch_raw, url)
+                _HLS_INFLIGHT[url] = fut
+        next_urls = list(_HLS_NEXT_SEGS.get(url, [])) if trigger_next else []
+
+    for nu in next_urls:
+        _schedule_prefetch(nu)
+
+    if hit:
+        return hit
+
+    try:
+        raw, ctype = fut.result(timeout=15)
+    finally:
+        with _HLS_CACHE_LOCK:
+            if _HLS_INFLIGHT.get(url) is fut:
+                _HLS_INFLIGHT.pop(url, None)
+
+    if ".m3u8" in url or "mpegurl" in ctype.lower():
+        rewritten = _rewrite_m3u8(raw.decode("utf-8", errors="replace"), url, port)
+        ctype = "application/vnd.apple.mpegurl; charset=utf-8"
+        _cache_put(url, rewritten, ctype)
+        return rewritten, ctype
+    _cache_put(url, raw, ctype)
+    return raw, ctype
+
+
+def _schedule_prefetch(url: str) -> None:
+    if not url:
+        return
+    with _HLS_CACHE_LOCK:
+        if url in _HLS_MEM_CACHE or url in _HLS_INFLIGHT:
+            return
+        fut = _HLS_POOL.submit(_fetch_raw, url)
+        _HLS_INFLIGHT[url] = fut
+
+    def _done(f: Future) -> None:
+        try:
+            raw, ctype = f.result()
+            _cache_put(url, raw, ctype)
+        except Exception:
+            pass
+        finally:
+            with _HLS_CACHE_LOCK:
+                if _HLS_INFLIGHT.get(url) is f:
+                    _HLS_INFLIGHT.pop(url, None)
+
+    fut.add_done_callback(_done)
+
+
+def prefetch_hls_video(hls_url: str) -> None:
+    """在详情页加载完成后，后台静默预热首部清单与前 2 个分片进本地内存代理。"""
+    if not hls_url or ".m3u8" not in hls_url:
+        return
+
+    def _job() -> None:
+        try:
+            port = _ensure_http_server()
+            master_bytes, _ = _get_or_fetch(hls_url, port, trigger_next=False)
+            master_raw = _proxy_session().get(hls_url, timeout=8).text if not master_bytes else None
+            # 直接用原始 master 解析 480p 视频流与音轨流
+            with _HLS_CACHE_LOCK:
+                pass
+            txt = requests.get(hls_url, timeout=8).text if master_raw is None else master_raw
+            m_aud = re.search(r'#EXT-X-MEDIA:TYPE=AUDIO[^#]*URI="([^"]+)"', txt)
+            streams = re.findall(r"#EXT-X-STREAM-INF:([^\n]+)\n([^\n]+)", txt)
+            vid_rel = ""
+            for info, uri in streams:
+                if "x480" in info or "x360" in info:
+                    vid_rel = uri.strip()
+                    break
+            if not vid_rel and streams:
+                vid_rel = streams[-1][1].strip()
+            for rel in (vid_rel, m_aud.group(1) if m_aud else ""):
+                if rel:
+                    sub_url = urljoin(hls_url, rel)
+                    _get_or_fetch(sub_url, port, trigger_next=False)
+                    with _HLS_CACHE_LOCK:
+                        for seg_u in list(_HLS_NEXT_SEGS.keys()):
+                            if seg_u.startswith(sub_url.rsplit("/", 1)[0]):
+                                pass
+                    # 预取该列表的前 2 个分片
+                    sub_txt = _proxy_session().get(sub_url, timeout=8).text
+                    cnt = 0
+                    m_map = re.search(r'#EXT-X-MAP:URI="([^"]+)"', sub_txt)
+                    if m_map:
+                        _schedule_prefetch(urljoin(sub_url, m_map.group(1)))
+                    for ln in sub_txt.splitlines():
+                        st = ln.strip()
+                        if st and not st.startswith("#"):
+                            _schedule_prefetch(urljoin(sub_url, st))
+                            cnt += 1
+                            if cnt >= 2:
+                                break
+        except Exception:
+            pass
+
+    _HLS_POOL.submit(_job)
+
+
 def _ensure_http_server() -> int:
     global _HLS_JS_BYTES, _HTTP_PORT
     with _HTTP_LOCK:
@@ -621,17 +815,40 @@ def _ensure_http_server() -> int:
                 pass
 
             def do_GET(self) -> None:
-                path = urlparse(self.path).path
-                if path == "/hls.min.js":
+                u = urlparse(self.path)
+                if u.path == "/hls.min.js":
                     self.send_response(200)
                     self.send_header("Content-Type", "application/javascript; charset=utf-8")
                     self.end_headers()
                     self.wfile.write(_HLS_JS_BYTES or b"")
-                elif path == "/player.html":
+                elif u.path == "/player.html":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.end_headers()
                     self.wfile.write(html_bytes)
+                elif u.path == "/proxy":
+                    qs = parse_qs(u.query)
+                    target = (qs.get("url") or [""])[0]
+                    if not target.startswith(("http://", "https://")):
+                        self.send_response(400)
+                        self.end_headers()
+                        return
+                    try:
+                        data, ctype = _get_or_fetch(target, _HTTP_PORT or 0, trigger_next=True)
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                    except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                        pass
+                    except Exception:
+                        try:
+                            self.send_response(502)
+                            self.end_headers()
+                        except Exception:
+                            pass
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -836,7 +1053,11 @@ class WebViewVideoWidget(QWidget):
         if not self._page_ready or not self._wv_ptr or self._closed:
             self._pending_open = (idx, url, thumb)
             return
-        self.exec_js(f"window.__openSlot && window.__openSlot({int(idx)}, {json.dumps(url)}, {json.dumps(thumb)})")
+        play_src = url
+        if ".m3u8" in url and url.startswith(("http://", "https://")):
+            port = _ensure_http_server()
+            play_src = f"http://127.0.0.1:{port}/proxy?url={quote(url, safe='')}"
+        self.exec_js(f"window.__openSlot && window.__openSlot({int(idx)}, {json.dumps(play_src)}, {json.dumps(thumb)})")
 
     def pause_video(self) -> None:
         self.exec_js("window.__pauseActive && window.__pauseActive()")
