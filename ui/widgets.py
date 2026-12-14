@@ -685,11 +685,9 @@ class MediaViewerDialog(FramelessDialog):
         super().__init__("商店媒体预览", parent)
         self.media_items = media_items
         self.index = max(0, min(start_index, len(media_items) - 1))
-        self._volume = 80
         self._wheel_locked = False
         self._thumb_btns: List[QPushButton] = []
-        self.video_pool: Dict[int, WebViewVideoWidget] = {}
-        self.cur_video: Optional[WebViewVideoWidget] = None
+        self.video_widget: Optional[WebViewVideoWidget] = None
 
         host = parent.window() if parent else None
         top_host = host
@@ -716,11 +714,10 @@ class MediaViewerDialog(FramelessDialog):
         self.img_lbl.setStyleSheet("background-color: #07090E; border-radius: 12px; color: #94A3B8;")
         self.stack.addWidget(self.img_lbl)
 
-        # Page 1: WebView2 + hls.js 缓冲池页
-        self.video_stack = QStackedWidget()
-        self.video_stack.setMinimumSize(760, 440)
-        self.video_stack.setStyleSheet("background-color: #090C12; border-radius: 12px;")
-        self.stack.addWidget(self.video_stack)
+        # Page 1: 单个 WebView2 + hls.js 多槽位播放器页
+        self.video_widget = WebViewVideoWidget()
+        self.video_widget.wheel_scrolled.connect(self._on_main_wheel)
+        self.stack.addWidget(self.video_widget)
 
         # 底部横向缩略图快速切换栏
         self.thumb_scroll = _StripScrollArea()
@@ -838,19 +835,6 @@ class MediaViewerDialog(FramelessDialog):
                 return
         super().wheelEvent(event)
 
-    def _on_vol_sync(self, vol: int) -> None:
-        self._volume = vol
-
-    def _get_or_create_video(self, idx: int) -> tuple:
-        if idx in self.video_pool:
-            return self.video_pool[idx], False
-        w = WebViewVideoWidget()
-        w.wheel_scrolled.connect(self._on_main_wheel)
-        w.volume_changed.connect(self._on_vol_sync)
-        self.video_pool[idx] = w
-        self.video_stack.addWidget(w)
-        return w, True
-
     def _prev(self) -> None:
         if self.index > 0:
             self.index -= 1
@@ -866,14 +850,12 @@ class MediaViewerDialog(FramelessDialog):
             self._prev()
         elif event.key() == Qt.Key_Right:
             self._next()
-        elif event.key() == Qt.Key_Space and self.stack.currentIndex() == 1 and self.cur_video:
-            self.cur_video.toggle_play()
+        elif event.key() == Qt.Key_Space and self.stack.currentIndex() == 1 and self.video_widget:
+            self.video_widget.toggle_play()
         else:
             super().keyPressEvent(event)
 
     def _load_current(self) -> None:
-        if self.cur_video:
-            self.cur_video.pause_video()
         self._update_strip_highlight()
 
         item = self.media_items[self.index]
@@ -883,17 +865,12 @@ class MediaViewerDialog(FramelessDialog):
         suffix = f" · {title}" if title else ""
         self._title_lbl.setText(f"{kind_tag}  ({self.index + 1} / {len(self.media_items)}){suffix}")
 
-        if kind == "video":
+        if kind == "video" and self.video_widget:
             self.stack.setCurrentIndex(1)
-            w, is_new = self._get_or_create_video(self.index)
-            self.cur_video = w
-            self.video_stack.setCurrentWidget(w)
-            if is_new:
-                w.load_video(item.get("url", ""), item.get("thumb", ""), volume=self._volume)
-            else:
-                w.set_volume(self._volume)
-                w.resume_video()
+            self.video_widget.open_slot(self.index, item.get("url", ""), item.get("thumb", ""))
         else:
+            if self.video_widget:
+                self.video_widget.pause_video()
             self.stack.setCurrentIndex(0)
             self._load_image(item.get("url", ""))
 
@@ -939,10 +916,9 @@ class MediaViewerDialog(FramelessDialog):
         )
 
     def _shutdown_videos(self) -> None:
-        for w in self.video_pool.values():
-            w.shutdown()
-        self.video_pool.clear()
-        self.cur_video = None
+        if self.video_widget:
+            self.video_widget.shutdown()
+            self.video_widget = None
 
     def done(self, r: int) -> None:
         self._shutdown_videos()
