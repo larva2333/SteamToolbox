@@ -154,6 +154,31 @@ _PLAYER_HTML = """<!DOCTYPE html>
     position: absolute; top: 50%; left: 80%; width: 10px; height: 10px;
     border-radius: 50%; background: #E2E8F0; transform: translate(-50%, -50%);
   }
+
+  /* 画质选择器 */
+  .qual-wrap { position: relative; flex-shrink: 0; }
+  .qual-btn {
+    height: 24px; padding: 0 9px; border-radius: 6px;
+    background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #E2E8F0; font-size: 11px; font-weight: 600; cursor: pointer;
+    display: flex; align-items: center; gap: 4px;
+  }
+  .qual-btn:hover { border-color: #3B82F6; background: rgba(59, 130, 246, 0.22); }
+  .qual-btn.hidden { display: none; }
+  .qual-menu {
+    position: absolute; right: 0; bottom: 32px; z-index: 60;
+    min-width: 96px; padding: 5px;
+    background: #151B27; border: 1px solid #3B82F6; border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+    display: none; flex-direction: column; gap: 2px;
+  }
+  .qual-menu.open { display: flex; }
+  .qual-opt {
+    padding: 6px 10px; border-radius: 6px; border: none; background: transparent;
+    color: #CBD5E1; font-size: 11px; font-weight: 600; text-align: left; cursor: pointer;
+  }
+  .qual-opt:hover { background: rgba(59, 130, 246, 0.22); color: #FFFFFF; }
+  .qual-opt.active { background: rgba(102, 192, 244, 0.25); color: #66C0F4; }
 </style>
 </head>
 <body>
@@ -183,6 +208,10 @@ _PLAYER_HTML = """<!DOCTYPE html>
       </div>
     </div>
     <div class="time-txt" id="timeTxt">00:00 / 00:00</div>
+    <div class="qual-wrap" id="qualWrap">
+      <button class="qual-btn hidden" id="qualBtn" title="切换视频画质">自动</button>
+      <div class="qual-menu" id="qualMenu"></div>
+    </div>
     <button class="icon-btn plain" id="volBtn" title="静音"></button>
     <div class="vol-wrap" id="volWrap">
       <div class="vol-track">
@@ -211,6 +240,8 @@ _PLAYER_HTML = """<!DOCTYPE html>
   const volWrap = document.getElementById('volWrap');
   const volFill = document.getElementById('volFill');
   const volThumb = document.getElementById('volThumb');
+  const qualBtn = document.getElementById('qualBtn');
+  const qualMenu = document.getElementById('qualMenu');
 
   const ICON_PLAY = '<svg viewBox="0 0 24 24"><polygon points="6,4 20,12 6,20"/></svg>';
   const ICON_PAUSE = '<svg viewBox="0 0 24 24"><rect x="5" y="4" width="4.5" height="16" rx="1"/><rect x="14.5" y="4" width="4.5" height="16" rx="1"/></svg>';
@@ -224,6 +255,60 @@ _PLAYER_HTML = """<!DOCTYPE html>
   let globalMuted = false;
   let seekingDrag = false;
   let bufTimer = null;
+  let preferredQualHeight = 0; // 0 表示默认“自动”
+
+  const syncQualityUI = () => {
+    const sl = curSlot();
+    if (!sl || !sl.hls || !sl.levels || sl.levels.length <= 1) {
+      qualBtn.classList.add('hidden');
+      qualMenu.classList.remove('open');
+      return;
+    }
+    qualBtn.classList.remove('hidden');
+    const isAuto = sl.selectedLevel === -1;
+    if (isAuto) {
+      const curLv = sl.hls.currentLevel >= 0 ? sl.levels[sl.hls.currentLevel] : null;
+      qualBtn.textContent = (curLv && curLv.height) ? `自动 (${curLv.height}p)` : '自动';
+    } else {
+      const selLv = sl.levels[sl.selectedLevel];
+      qualBtn.textContent = (selLv && selLv.height) ? `${selLv.height}p` : '高清';
+    }
+
+    qualMenu.innerHTML = '';
+    const mkOpt = (label, lvIdx) => {
+      const b = document.createElement('button');
+      b.className = 'qual-opt' + (sl.selectedLevel === lvIdx ? ' active' : '');
+      b.textContent = label;
+      b.onclick = (e) => {
+        e.stopPropagation();
+        qualMenu.classList.remove('open');
+        sl.selectedLevel = lvIdx;
+        if (lvIdx === -1) {
+          preferredQualHeight = 0;
+          sl.hls.autoLevelCapping = sl.capIdx >= 0 ? sl.capIdx : -1;
+          sl.hls.currentLevel = -1;
+        } else {
+          preferredQualHeight = (sl.levels[lvIdx] && sl.levels[lvIdx].height) || 0;
+          sl.hls.autoLevelCapping = -1;
+          sl.hls.currentLevel = lvIdx;
+        }
+        syncQualityUI();
+      };
+      qualMenu.appendChild(b);
+    };
+    mkOpt('自动', -1);
+    const sorted = sl.levels.map((lv, i) => ({ lv, i })).sort((a, b) => (b.lv.height || 0) - (a.lv.height || 0));
+    for (const it of sorted) {
+      const label = it.lv.height ? `${it.lv.height}p` : `${Math.round((it.lv.bitrate || 0) / 1000)}k`;
+      mkOpt(label, it.i);
+    }
+  };
+
+  qualBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    qualMenu.classList.toggle('open');
+  });
+  window.addEventListener('click', () => qualMenu.classList.remove('open'));
 
   const post = (obj) => {
     try { window.chrome && window.chrome.webview && window.chrome.webview.postMessage(JSON.stringify(obj)); } catch (e) {}
@@ -372,6 +457,7 @@ _PLAYER_HTML = """<!DOCTYPE html>
       }
       syncPlayUI();
       syncVolUI();
+      syncQualityUI();
       return;
     }
 
@@ -380,7 +466,7 @@ _PLAYER_HTML = """<!DOCTYPE html>
     vid.playsInline = true;
     stage.insertBefore(vid, centerPlay);
 
-    const sl = { vid, hls: null, started: false };
+    const sl = { vid, hls: null, started: false, levels: [], capIdx: -1, selectedLevel: -1 };
     slots[idx] = sl;
 
     posterLayer.classList.remove('hidden');
@@ -445,11 +531,12 @@ _PLAYER_HTML = """<!DOCTYPE html>
       hls.loadSource(src);
       hls.attachMedia(vid);
       hls.on(Hls.Events.MANIFEST_PARSED, (ev, data) => {
-        // Steam master.m3u8 通常把 1080p 排在最前；优先挑选 480p/720p 秒开并封顶 720p
         const lvls = (data && data.levels) || [];
+        sl.levels = lvls;
         let startIdx = -1, startH = -1;
         let capIdx = -1, capH = -1;
         let minIdx = 0, minB = Infinity;
+        let prefIdx = -1;
         for (let i = 0; i < lvls.length; i++) {
           const lv = lvls[i];
           const h = lv.height || 0;
@@ -457,12 +544,26 @@ _PLAYER_HTML = """<!DOCTYPE html>
           if (b > 0 && b < minB) { minB = b; minIdx = i; }
           if (h > 0 && h <= 760 && h > capH) { capH = h; capIdx = i; }
           if (h > 0 && h <= 540 && h > startH) { startH = h; startIdx = i; }
+          if (preferredQualHeight > 0 && h === preferredQualHeight) { prefIdx = i; }
         }
         if (startIdx < 0) startIdx = minIdx;
-        if (capIdx >= 0) hls.autoLevelCapping = capIdx;
-        hls.currentLevel = startIdx;
+        sl.capIdx = capIdx;
+        if (prefIdx >= 0) {
+          sl.selectedLevel = prefIdx;
+          hls.autoLevelCapping = -1;
+          hls.currentLevel = prefIdx;
+        } else {
+          sl.selectedLevel = -1;
+          if (capIdx >= 0) hls.autoLevelCapping = capIdx;
+          hls.startLevel = startIdx;
+          hls.currentLevel = -1;
+        }
         hls.startLoad();
         safePlay(vid);
+        if (activeIdx === idx) syncQualityUI();
+      });
+      hls.on(Hls.Events.LEVEL_SWITCHED, () => {
+        if (activeIdx === idx && sl.selectedLevel === -1) syncQualityUI();
       });
       hls.on(Hls.Events.ERROR, (ev, data) => {
         if (data.fatal && !sl.started && activeIdx === idx) {
@@ -475,6 +576,7 @@ _PLAYER_HTML = """<!DOCTYPE html>
     }
     syncPlayUI();
     syncVolUI();
+    syncQualityUI();
   };
 
   window.__pauseActive = () => {
