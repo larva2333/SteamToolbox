@@ -15,8 +15,9 @@ def get_app_dir() -> Path:
 
 
 APP_DIR = get_app_dir()
-BIN_DIR = APP_DIR / "bin"
-ASSETS_DIR = APP_DIR / "assets"
+_RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
+BIN_DIR = APP_DIR / "bin" if (APP_DIR / "bin").is_dir() else (_RES_DIR / "bin")
+ASSETS_DIR = APP_DIR / "assets" if (APP_DIR / "assets").is_dir() else (_RES_DIR / "assets")
 DEFAULT_DATA_DIR = APP_DIR / "data"
 DEFAULT_KEYS_DIR = DEFAULT_DATA_DIR / "keys"
 DEFAULT_CACHE_DIR = DEFAULT_DATA_DIR / "cache"

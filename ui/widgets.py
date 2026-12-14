@@ -909,12 +909,14 @@ class MediaViewerDialog(FramelessDialog):
         port = self._server_port or ensure_player_server()
         self._server_port = port
         x, y, w, h = self._video_screen_rect()
-        worker_script = str(Path(__file__).resolve().parent / "player_worker.py")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._player_proc = subprocess.Popen(
-            [sys.executable, worker_script, str(port), str(x), str(y), str(w), str(h), str(idx), url, thumb],
-            creationflags=flags,
-        )
+        args = [str(port), str(x), str(y), str(w), str(h), str(idx), url, thumb]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--player-worker", *args]
+        else:
+            worker_script = str(Path(__file__).resolve().parent / "player_worker.py")
+            cmd = [sys.executable, worker_script, *args]
+        self._player_proc = subprocess.Popen(cmd, creationflags=flags)
 
     def _load_current(self) -> None:
         self._update_strip_highlight()

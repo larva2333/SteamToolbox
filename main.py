@@ -33,6 +33,11 @@ def _setup_logging() -> None:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--player-worker":
+        from ui.player_worker import main as worker_main
+        sys.argv = [sys.argv[0]] + sys.argv[2:]
+        worker_main()
+        return 0
     _setup_logging()
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SteamToolbox.Modern.App.1.0")
