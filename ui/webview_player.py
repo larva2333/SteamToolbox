@@ -518,11 +518,12 @@ _PLAYER_HTML = """<!DOCTYPE html>
     if (src.includes('.m3u8') && window.Hls && Hls.isSupported()) {
       const hls = new Hls({
         autoStartLoad: false,
+        startFragPrefetch: true,
         capLevelToPlayerSize: true,
-        abrEwmaDefaultEstimate: 1200000,
-        abrBandWidthFactor: 0.85,
-        abrBandWidthUpFactor: 0.55,
-        maxBufferLength: 15,
+        abrEwmaDefaultEstimate: 2500000,
+        abrBandWidthFactor: 0.95,
+        abrBandWidthUpFactor: 0.7,
+        maxBufferLength: 10,
         maxMaxBufferLength: 60,
         backBufferLength: 90,
         enableWorker: true
@@ -725,6 +726,15 @@ def _acquire_shared_env(cb_fn: Callable[[int, Optional[int]], None]) -> None:
     cb = _ComCallback(_on_done, ctypes.HRESULT)
     _ENV_KEEPALIVE_CBS.append(cb)
     loader.CreateCoreWebView2EnvironmentWithOptions(None, str(udir), None, cb.ptr)
+
+
+def warmup_webview2() -> None:
+    """在打开游戏详情页时静默预热 WebView2 环境，点开视频即可秒连。"""
+    try:
+        _ensure_http_server()
+        _acquire_shared_env(lambda _hr, _env: None)
+    except Exception:
+        pass
 
 
 class WebViewVideoWidget(QWidget):

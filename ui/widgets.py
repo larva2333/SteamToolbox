@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import (
 )
 
 from config import DEFAULT_CACHE_DIR, IMAGE_CACHE_DIR, config
-from ui.webview_player import WebViewVideoWidget
+from ui.webview_player import WebViewVideoWidget, warmup_webview2
 
 
 class WorkerSignals(QObject):
@@ -1071,6 +1071,7 @@ class GameDetailDialog(FramelessDialog):
 
         self._content.addWidget(reviews_card)
         self._content.addStretch()
+        QTimer.singleShot(150, warmup_webview2)
 
         # 底部操作栏
         btn_row = QHBoxLayout()
